@@ -406,19 +406,21 @@ bool CWinSystemWayland::CreateNewWindow(const std::string& name,
 
 IShellSurface* CWinSystemWayland::CreateShellSurface(const std::string& name)
 {
-  IShellSurface* shell = CShellSurfaceXdgShell::TryCreate(*this, *m_connection, m_surface, name,
-                                                          std::string(CCompileInfo::GetAppName()));
+  // Allow a dedicated application launcher to supply the desktop identity
+  // without changing Kodi's package name or resource lookup.
+  const char* windowTitle = getenv("KODI_WINDOW_TITLE");
+  const char* desktopId = getenv("KODI_DESKTOP_ID");
+  const std::string title = windowTitle && *windowTitle ? windowTitle : name;
+  const std::string appId =
+      desktopId && *desktopId ? desktopId : std::string(CCompileInfo::GetAppName());
+  IShellSurface* shell = CShellSurfaceXdgShell::TryCreate(*this, *m_connection, m_surface, title, appId);
   if (!shell)
-  {
-    shell = CShellSurfaceXdgShellUnstableV6::TryCreate(*this, *m_connection, m_surface, name,
-                                                       std::string(CCompileInfo::GetAppName()));
-  }
+    shell = CShellSurfaceXdgShellUnstableV6::TryCreate(*this, *m_connection, m_surface, title, appId);
   if (!shell)
   {
     CLog::LogF(LOGWARNING, "Compositor does not support xdg_shell protocol (stable or unstable v6) "
                            "- falling back to wl_shell, not all features might work");
-    shell = new CShellSurfaceWlShell(*this, *m_connection, m_surface, name,
-                                     std::string(CCompileInfo::GetAppName()));
+    shell = new CShellSurfaceWlShell(*this, *m_connection, m_surface, title, appId);
   }
 
   return shell;
