@@ -23,6 +23,11 @@
 
 #include "PlatformDefs.h"
 
+#include <charconv>
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
+
 extern "C"
 {
 #include <libdisplay-info/cta-vic.h>
@@ -575,6 +580,51 @@ void CDRMUtils::PrintDrmDeviceInfo(drmDevicePtr device)
 
 bool CDRMUtils::OpenDrm(bool needConnector)
 {
+  if (const char* lease = std::getenv("KODI_DRM_LEASE_FD"))
+  {
+    // The compositor grants a single active HDMI pipeline. Never reopen
+    // the primary node or attempt to acquire the compositor's DRM master.
+    int fd = -1;
+    const auto end = lease + std::strlen(lease);
+    const auto parsed = std::from_chars(lease, end, fd);
+    if (!needConnector || parsed.ec != std::errc{} || parsed.ptr != end || fd < 3 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+      return false;
+
+    auto objects = drmModeGetLease(fd);
+    if (!objects)
+      return false;
+    const bool restricted = objects->count == 3 || objects->count == 4;
+    drmFree(objects);
+    if (!restricted || drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1))
+      return false;
+
+    auto resources = drmModeGetResources(fd);
+    if (!resources)
+      return false;
+    const bool single = resources->count_connectors == 1 && resources->count_crtcs == 1;
+    drmModeFreeResources(resources);
+    if (!single)
+      return false;
+
+    auto driver = drmGetVersion(fd);
+    m_isAmdGpu = driver && driver->name && std::strcmp(driver->name, "amdgpu") == 0;
+    if (driver)
+      drmFreeVersion(driver);
+    if (!m_isAmdGpu)
+      return false;
+
+    m_fd = fd;
+    m_drm_quirks |= QUIRK_NEEDSPRIMARY | QUIRK_AMD_HDR10_HDMI_AUTO_FORMAT;
+    m_renderDevicePath = drmGetRenderDeviceNameFromFd(fd);
+    if (m_renderDevicePath)
+      m_renderFd = open(m_renderDevicePath, O_RDWR | O_CLOEXEC);
+    if (m_renderFd < 0)
+      return false;
+    CLog::LogF(LOGINFO, "Using leased DRM output and render node {}", m_renderDevicePath);
+    return true;
+  }
+
   int numDevices = drmGetDevices2(0, nullptr, 0);
   if (numDevices <= 0)
   {
@@ -752,7 +802,10 @@ bool CDRMUtils::InitDrm()
   if (!FindPreferredMode())
     return false;
 
-  ret = drmSetMaster(m_fd);
+  const bool leased = std::getenv("KODI_DRM_LEASE_FD") != nullptr;
+  if (leased && (m_connector->GetType() != "HDMI-A" || !m_orig_crtc->GetModeValid()))
+    return false;
+  ret = leased ? 0 : drmSetMaster(m_fd);
   if (ret < 0)
   {
     CLog::LogF(LOGDEBUG, "Failed to set drm master, will try to authorize instead: {}",
@@ -927,13 +980,17 @@ bool CDRMUtils::RestoreOriginalMode()
 
 void CDRMUtils::DestroyDrm()
 {
-  RestoreOriginalMode();
+  // The lease broker owns the original framebuffer and restores the
+  // connector and CRTC together after Kodi releases its scanout buffers.
+  if (m_fd >= 0 && !std::getenv("KODI_DRM_LEASE_FD"))
+  {
+    RestoreOriginalMode();
+    if (drmAuthMagic(m_fd, 0) == EINVAL)
+      drmDropMaster(m_fd);
+  }
 
-  if (drmAuthMagic(m_fd, 0) == EINVAL)
-    drmDropMaster(m_fd);
-
-  close(m_renderFd);
-  close(m_fd);
+  close(std::exchange(m_renderFd, -1));
+  close(std::exchange(m_fd, -1));
 
   m_connector = nullptr;
   m_encoder = nullptr;

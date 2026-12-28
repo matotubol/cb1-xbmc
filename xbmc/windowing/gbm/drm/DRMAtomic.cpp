@@ -26,6 +26,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <cstdlib>
 #include <errno.h>
 #include <string.h>
 #include <thread>
@@ -1006,7 +1007,7 @@ bool CDRMAtomic::InitDrm()
   // but only when the hardware is atomic capable so a not-yet-ready display is
   // given time to appear. Genuinely non-atomic hardware skips the retry and
   // returns immediately, so a legacy fall-through is never delayed.
-  if (!opened && SupportsAtomicModesetting())
+  if (!opened && !std::getenv("KODI_DRM_LEASE_FD") && SupportsAtomicModesetting())
   {
     constexpr int maxPasses = 3;
     constexpr auto retryDelay = std::chrono::milliseconds(500);

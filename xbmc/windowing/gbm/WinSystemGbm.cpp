@@ -229,11 +229,15 @@ constexpr auto ColorimetryMap = make_map<KODI::UTILS::Colorimetry, std::string_v
 
 CWinSystemGbm::CWinSystemGbm()
   : m_DRM(nullptr),
-    m_GBM(std::make_unique<CGBMUtils>()),
-    m_libinput(std::make_unique<CLibInputHandler>())
+    m_GBM(std::make_unique<CGBMUtils>())
 {
   m_dpms = std::make_shared<CGBMDPMSSupport>();
-  m_libinput->Start();
+  // A display lease does not transfer the desktop's input seat.
+  if (!std::getenv("KODI_DRM_LEASE_FD"))
+  {
+    m_libinput = std::make_unique<CLibInputHandler>();
+    m_libinput->Start();
+  }
   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(
       this, {SETTING_VIDEOSCREEN_COLORRANGE, SETTING_VIDEOSCREEN_COLORFORMAT,
              SETTING_VIDEOSCREEN_MAXBPC});
@@ -279,6 +283,8 @@ bool CWinSystemGbm::InitWindowSystem()
   {
     CLog::Log(LOGERROR, "CWinSystemGbm::{} - failed to initialize Atomic DRM", __FUNCTION__);
     m_DRM.reset();
+    if (std::getenv("KODI_DRM_LEASE_FD"))
+      return false;
 
     // Legacy DRM is only for drivers with no atomic modesetting support. An
     // atomic-capable driver that failed to init (e.g. no connector ready yet
