@@ -2428,7 +2428,9 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
   const auto& sourcePicture = m_buffers[index].doviSourcePicture;
   auto* window = sourcePicture ? dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
       CServiceBroker::GetWinSystem()) : nullptr;
-  if (sourcePicture)
+  // Wayland also retains the source picture for metadata. Only GBM
+  // prepares a display transaction before the ordinary GLES draw.
+  if (sourcePicture && window)
   {
     const auto& picture = *sourcePicture;
 #ifdef CB1_HAS_HDR10_AI
@@ -2436,8 +2438,6 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
     if (SoftwareHDR10AIBufferCount(picture, m_fps, m_renderOrientation) > m_softwareAIBuffers)
       return false;
 #endif
-    if (!window)
-      return false;
     if (m_p20IPT && !DVBRIDGE::WantsNativeOutput(&picture))
     {
       // Quick Switch or import can select compatibility after Configure.
