@@ -345,7 +345,22 @@ public:
   }
 
   // \brief Check if a stream can match the user settings
-  bool relevant(const SelectionStream& ss) const { return !m_filter(ss); }
+  bool relevant(const SelectionStream& ss, bool onlySubtitle = false) const
+  {
+    if (!m_filter(ss))
+      return true;
+
+    // Media default can play foreign audio. A sole forced default in the UI language
+    // can still be intended for the viewer.
+    constexpr int flags = FLAG_FORCED | FLAG_DEFAULT;
+    if (!onlySubtitle || m_subStream >= 0 || !m_filter.IsPreferredForced() ||
+        STREAM_SOURCE_MASK(ss.source) != STREAM_SOURCE_DEMUX || (ss.flags & flags) != flags ||
+        !IsKnownLanguage(ss.language))
+      return false;
+
+    return StreamUtils::AudioPreferences::Current().mediaDefault &&
+           ss.language.Matches(g_langInfo.GetSubtitleLanguage(true));
+  }
 
   bool operator()(const SelectionStream& lh, const SelectionStream& rh) const
   {
@@ -1458,7 +1473,35 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   }
 
   if (noBlurayMenu)
+  {
+    PublishBlurayStreams();
     SynchronizeDemuxer();
+  }
+}
+
+void CVideoPlayer::PublishBlurayStreams()
+{
+#if defined(HAVE_LIBBLURAY)
+  if (!m_pDemuxer)
+    return;
+
+  // Otherwise the disc's own default takes over again on the next clip or seek.
+  auto& bluray = static_cast<CDVDInputStreamBluray&>(*m_pInputStream);
+  const auto selected = [this](const CCurrentStream& current) -> const CDemuxStream*
+  {
+    return current.id >= 0 && STREAM_SOURCE_MASK(current.source) == STREAM_SOURCE_DEMUX
+               ? m_pDemuxer->GetStream(current.demuxerId, current.id)
+               : nullptr;
+  };
+  if (const auto* audio = selected(m_CurrentAudio);
+      audio && bluray.SetActiveAudioStream(audio->dvdNavId, true))
+    m_dvd.iSelectedAudioStream = audio->dvdNavId;
+  if (const auto* subtitle = selected(m_CurrentSubtitle);
+      subtitle &&
+      bluray.SetActiveSubtitleStream(subtitle->dvdNavId, m_VideoPlayerVideo->IsSubtitleEnabled(),
+                                     true))
+    m_dvd.iSelectedSPUStream = subtitle->dvdNavId;
+#endif
 }
 
 void CVideoPlayer::OpenDefaultSubtitleStream()
@@ -1476,7 +1519,8 @@ void CVideoPlayer::OpenDefaultSubtitleStream()
   if (m_CurrentSubtitle.source == STREAM_SOURCE_VIDEOMUX)
     CloseStream(m_CurrentSubtitle, false);
 
-  for (const auto& stream : m_SelectionStreams.Get(StreamType::SUBTITLE, psp))
+  const auto subtitles = m_SelectionStreams.Get(StreamType::SUBTITLE, psp);
+  for (const auto& stream : subtitles)
   {
     if (OpenStream(m_CurrentSubtitle, stream.demuxerId, stream.id, stream.source))
     {
@@ -1485,7 +1529,7 @@ void CVideoPlayer::OpenDefaultSubtitleStream()
       // video specific settings: respect the user's choice
       if (isDefaultVideosettings)
       {
-        if (!psp.relevant(stream))
+        if (!psp.relevant(stream, subtitles.size() == 1))
           visible = false;
 
         // Image type subtitles (e.g. VOBSUB) can support "forced" flag on overlays (images)
@@ -2319,6 +2363,22 @@ void CVideoPlayer::Process()
       m_CurrentRadioRDS.inited = false;
       m_CurrentAudioID3.inited = false;
 
+      auto drainInterval = 100ms;
+#ifdef CB1_HAS_HDR10_AI
+      // Demux EOF can precede a profile switch in the last buffered seconds.
+      if (m_CurrentVideo.id >= 0 && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
+          g_application.GetRenderGUI() && m_renderManager.HDR10AILookahead())
+      {
+        drainInterval = 10ms;
+        if (m_caching == CACHESTATE_INIT && !m_bAbortRequest && !m_cachingTimer.IsTimePast() &&
+            m_renderManager.HDR10AIReprimingBuffered())
+        {
+          CThread::Sleep(drainInterval);
+          continue;
+        }
+      }
+#endif
+
       // if we are caching, start playing it again
       SetCaching(CACHESTATE_DONE);
 
@@ -2328,7 +2388,7 @@ void CVideoPlayer::Process()
           (m_CurrentVideo.id >= 0 && g_application.GetRenderGUI() &&
            m_renderManager.HasPendingVideoPresentation()))
       {
-        CThread::Sleep(100ms);
+        CThread::Sleep(drainInterval);
         continue;
       }
 

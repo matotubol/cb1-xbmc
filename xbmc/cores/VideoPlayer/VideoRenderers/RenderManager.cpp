@@ -483,14 +483,25 @@ bool CRenderManager::PrepareHDR10AILookahead(std::unique_lock<CCriticalSection>&
 #endif
       );
   const bool selected = m_presentstep == PRESENT_FLIP && m_pRenderer->HDR10AILookahead();
+  // A switch can start after selection. The new analysis still owns that
+  // picture until its first commit, even before the renderer has drawn it.
+  const bool primingSelected = m_presentstep == PRESENT_FRAME && m_aiSwitchPriming &&
+                               !m_aiGuiReady;
 #ifdef HAVE_DVBRIDGE
   // Recaching can stop the clock between priming and selecting the same first picture.
-  if (paused && selected && m_aiQueueReady && !m_aiGuiReady &&
-      !m_pRenderer->HDR10AIFrameCommitted() && CServiceBroker::GetDataCacheCore().GetSpeed() == 1.0f)
-    paused = false;
+  if (paused && (selected || primingSelected) && m_aiQueueReady && !m_aiGuiReady &&
+      !m_pRenderer->HDR10AIFrameCommitted())
+  {
+    const auto speed = CServiceBroker::GetDataCacheCore().GetSpeed();
+    // A user pause during priming can reach FLIP after analysis finished.
+    // Complete just that draw. The presentation clock stays paused.
+    if (speed == 1.0f ||
+        (speed == 0.0f && selected && m_aiSwitchPriming && !m_cb1PresentPending))
+      paused = false;
+  }
 #endif
   // A seek can retain the old scanout, but only the new queue may prime AI.
-  if (m_aiStartPts != DVD_NOPTS_VALUE && (paused || pending || selected))
+  if (primingSelected || (m_aiStartPts != DVD_NOPTS_VALUE && (paused || pending || selected)))
     queue.push_front(m_presentsource);
   if (queue.empty()) { m_aiStartupBuffered = false; return false; }
   uint64_t deadline = 0;
@@ -547,13 +558,34 @@ bool CRenderManager::ExecuteHDR10AIQueuePreparation(
   if (preparation.execute)
   {
     m_aiGUIOwnsRenderer = true;
+#if defined(HAVE_DVBRIDGE) && defined(HAS_GLES)
+    const bool switchHead = m_presentstep == PRESENT_READY ||
+        (!m_cb1PresentPending && (m_presentstep == PRESENT_FLIP || m_presentstep == PRESENT_FRAME) &&
+         queue.front() == m_presentsource);
+    // The first preparation can already spend a refresh on the new profile.
+    if (lookahead && DVBRIDGE::curveSwitchReceipt.load(std::memory_order_relaxed) &&
+        m_showVideo && m_aiGuiReady && !m_aiSwitchPriming && !paused &&
+        !m_forceNext && switchHead &&
+        CServiceBroker::GetDataCacheCore().GetSpeed() == 1.0f)
+    {
+      auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmDVContext*>(
+          CServiceBroker::GetWinSystem());
+      m_aiSwitchPreparing = window && window->HDR10AISelectionPending();
+    }
+#endif
     // Renderer destruction/flush and all GL calls remain GUI-thread owned.
     // The callback owns its pictures/layers and reads no renderer slots.
     lock.unlock();
     HDR10AIQueuePreparation::Outcome outcome{};
     try { outcome = preparation.execute(); }
-    catch (...) { lock.lock(); m_aiStartupBuffered = false; throw; }
+    catch (...)
+    {
+      lock.lock();
+      m_aiSwitchPreparing = m_aiStartupBuffered = false;
+      throw;
+    }
     lock.lock();
+    m_aiSwitchPreparing = false;
     if (generation != m_aiQueueGeneration || renderer != m_pRenderer ||
         !preparation.publish || !preparation.publish(outcome))
     {
@@ -572,7 +604,26 @@ bool CRenderManager::ExecuteHDR10AIQueuePreparation(
     }
     m_aiStartupBuffered = preparation.buffered && outcome.lookahead;
     // After rejection, fresh pending analysis is not yet a new selected frame.
-    if (outcome.lookahead && !lookahead)
+    bool reprime = !lookahead;
+    if (!outcome.lookahead || !lookahead)
+      m_aiSwitchPriming = false;
+#if defined(HAVE_DVBRIDGE) && defined(HAS_GLES)
+    // A profile switch also rebuilds the analysis window. Buffer A/V until its first commit.
+    if (lookahead && outcome.lookahead && m_showVideo && m_aiGuiReady && !paused &&
+        !m_forceNext && switchHead)
+    {
+      auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmDVContext*>(
+          CServiceBroker::GetWinSystem());
+      if (window && window->GeneratedFirstDraw() &&
+          CServiceBroker::GetDataCacheCore().GetSpeed() == 1.0f)
+      {
+        reprime = true;
+        m_aiSwitchPriming = true;
+        m_aiFullscreenWanted = false;
+      }
+    }
+#endif
+    if (outcome.lookahead && reprime)
     {
       m_aiStartPts = DVD_NOPTS_VALUE;
       m_aiGuiReady = false;
@@ -590,7 +641,7 @@ bool CRenderManager::ExecuteHDR10AIQueuePreparation(
   {
     m_aiStartPts = startPts;
     // A new AI epoch must select its primed head, not redraw the retained native frame.
-    if (m_pRenderer->HDR10AILookahead() && m_presentstep == PRESENT_FRAME)
+    if (m_pRenderer->HDR10AILookahead() && m_presentstep == PRESENT_FRAME && !m_aiSwitchPriming)
       m_presentstep = PRESENT_READY;
   }
   return m_aiQueueReady;
@@ -647,7 +698,7 @@ bool CRenderManager::PrepareHDR10AIStartup(bool fullscreen)
     if (m_aiFullscreenWanted)
       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
   }
-  return m_aiGuiReady;
+  return m_aiGuiReady && !m_aiSwitchPreparing;
 }
 
 bool CRenderManager::HDR10AIPriming()
@@ -655,6 +706,14 @@ bool CRenderManager::HDR10AIPriming()
   std::unique_lock lock(m_presentlock);
   return m_pRenderer && m_pRenderer->HDR10AILookahead() &&
       m_aiFullscreenRequested && !m_aiGuiReady;
+}
+
+bool CRenderManager::HDR10AIReprimingBuffered()
+{
+  std::unique_lock lock(m_presentlock);
+  return m_pRenderer && m_pRenderer->HDR10AILookahead() && m_showVideo &&
+         m_aiFullscreenRequested && (!m_aiGuiReady || m_aiSwitchPreparing) && m_aiStartupBuffered &&
+         !m_queued.empty() && !m_aiDraining && !m_forceNext;
 }
 
 bool CRenderManager::HDR10AIStartupBuffered()
@@ -692,6 +751,8 @@ void CRenderManager::ResetHDR10AIQueue()
   m_aiDraining = false;
   m_aiQueueReady = true;
   m_aiFullscreenRequested = m_aiGuiReady = m_aiFullscreenWanted = false;
+  m_aiSwitchPriming = false;
+  m_aiSwitchPreparing = false;
 }
 #endif
 
@@ -743,6 +804,19 @@ void CRenderManager::FrameMove()
         m_cb1PresentPending = false;
         m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
       }
+#ifdef CB1_HAS_HDR10_AI
+      // After a seek Render cannot submit the discarded selection. Configure
+      // must finish before the decoder can supply the next lookahead picture.
+      if (m_aiDraining && m_queued.empty() && !m_cb1PresentPending && !m_cb1OutputPending &&
+          !m_showVideo && !m_aiGuiReady && m_aiStartPts == DVD_NOPTS_VALUE &&
+          m_pRenderer->HDR10AILookahead())
+      {
+        if (m_presentstep == PRESENT_FRAME)
+          m_presentstep = PRESENT_IDLE;
+        if (m_presentstep == PRESENT_IDLE)
+          m_presentevent.notifyAll();
+      }
+#endif
     }
 #endif
 #ifdef CB1_HAS_HDR10_AI
@@ -751,8 +825,27 @@ void CRenderManager::FrameMove()
         m_pRenderer->HDR10AIFrameCommitted() && (!m_aiFullscreenWanted ||
         CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_FULLSCREEN_VIDEO)))
     {
-      m_aiGuiReady = true;
-      m_presentevent.notifyAll();
+#if defined(HAVE_DVBRIDGE) && defined(HAS_GLES)
+      // Warm the empty asynchronous queue after the synchronous switch page.
+      // Only a contiguous PTS can extend the primed window. Matroska rounds to ms.
+      auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmDVContext*>(
+          CServiceBroker::GetWinSystem());
+      if (m_aiSwitchPriming && m_presentstep == PRESENT_READY && !m_queued.empty() &&
+          !m_forceNext && !m_aiDraining && m_dvdClock.IsPaused() &&
+          CServiceBroker::GetDataCacheCore().GetSpeed() == 1.0f && window &&
+          window->GeneratedSegmentClock() && !window->CB1AsyncPlayback() &&
+          m_Queue[m_queued.front()].pts != DVD_NOPTS_VALUE &&
+          std::abs(m_Queue[m_queued.front()].pts - m_aiStartPts) <= DVD_TIME_BASE * 0.001)
+      {
+        m_aiSwitchPriming = false;
+        m_aiStartPts = DVD_NOPTS_VALUE;
+      }
+      else
+#endif
+      {
+        m_aiGuiReady = true;
+        m_presentevent.notifyAll();
+      }
     }
     bool aiReselection = false;
     if (m_pRenderer->HDR10AIQueueEligible())
@@ -772,7 +865,8 @@ void CRenderManager::FrameMove()
         && !m_cb1PresentPending && !m_pRenderer->VideoRenderLayerPending()
 #endif
 #ifdef CB1_HAS_HDR10_AI
-        && !(m_presentstep == PRESENT_FRAME && m_pRenderer->HDR10AIFramePending())
+        && !(m_presentstep == PRESENT_FRAME &&
+             (m_pRenderer->HDR10AIFramePending() || (m_aiSwitchPriming && !m_aiGuiReady)))
 #endif
         )
     {
@@ -1330,6 +1424,13 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     // Pending readiness is normal; rejected ownership cannot render old RGB.
     if (m_aiQueuePreparationStale || (m_pRenderer->HDR10AILookahead() && !m_aiGuiReady &&
         (m_aiStartPts == DVD_NOPTS_VALUE || m_presentstep != PRESENT_FRAME))) return;
+#if defined(HAVE_DVBRIDGE) && defined(HAS_GLES)
+    // The primed page is already on screen until we select its successor.
+    if (m_aiSwitchPriming && m_aiGuiReady && m_presentstep == PRESENT_READY && !m_forceNext &&
+        m_pRenderer->HDR10AILookahead() &&
+        CServiceBroker::GetDataCacheCore().GetSpeed() == 1.0f)
+      return;
+#endif
   }
 #endif
 
@@ -1958,8 +2059,8 @@ void CRenderManager::PrepareNextRender()
   // Renderers that hand frames to a hardware plane queue (VideoBypassesFramebuffer)
   // cannot take a released frame back: frames released without the latency during an
   // internal pause (caching, display reset) keep that lead and video stays ahead of audio.
-  const bool isPaused =
-      m_dvdClock.IsPaused() && !(m_pRenderer && m_pRenderer->VideoBypassesFramebuffer());
+  const bool clockPaused = m_dvdClock.IsPaused();
+  const bool isPaused = clockPaused && !(m_pRenderer && m_pRenderer->VideoBypassesFramebuffer());
 
   bool cb1Async = false;
   bool generatedFirst = false;
@@ -1967,6 +2068,7 @@ void CRenderManager::PrepareNextRender()
   bool resetPhase = false;
   bool adaptive = false;
   std::optional<double> completionAge;
+  std::optional<std::pair<double, uint64_t>> presented;
 #ifdef HAVE_DVBRIDGE
 #if defined(CB1_HAS_HDR10_AI) && defined(HAS_GLES)
   uint64_t selectionAnchor = 0;
@@ -1986,7 +2088,7 @@ void CRenderManager::PrepareNextRender()
       completionAge = window->CB1PresentationAge();
     if (cb1Async)
     {
-      const auto presented = window->CB1PresentedPicture();
+      presented = window->CB1PresentedPicture();
       if (presented && !generatedClock)
         m_clockSync.m_cb1Latency.Completed(presented->first, presented->second);
 #if defined(CB1_HAS_HDR10_AI) && defined(HAS_GLES)
@@ -2021,6 +2123,32 @@ void CRenderManager::PrepareNextRender()
   const double nextFramePts =
       m_dvdClock.GetClockSpeed() < 0 ? renderPts : m_Queue[m_queued.front()].pts;
 
+#ifdef HAVE_DVBRIDGE
+  // After a long opening still there is no pending picture to provide the second
+  // refresh of the usual async DV lead. With one picture per refresh the first
+  // moving picture can go straight to the next scanout. Keep the normal lead
+  // for its successor so the queue can fill behind it. A generated page queue
+  // already counts its own depth.
+  if (cb1Async && !generatedClock && !clockPaused && !m_forceNext &&
+      m_dvdClock.GetClockSpeed() == 1.0 &&
+      !completionAge && presented && m_clockSync.m_enabled &&
+      !m_clockSync.m_cb1Latency.EstimateUs() &&
+      frametime > 16000.0 && frametime < 17500.0 &&
+      std::abs(static_cast<double>(m_fps) * frametime - DVD_TIME_BASE) < 0.002 * DVD_TIME_BASE &&
+      m_Queue[m_presentsource].pts != DVD_NOPTS_VALUE &&
+      std::abs(presented->first - m_Queue[m_presentsource].pts) < 1000.0 &&
+      nextFramePts > presented->first && presented->second != 0 &&
+      std::abs(m_displayLatency - 2.0 * frametime) < 0.1 * frametime &&
+      !window->HasPendingCB1VideoPresentation())
+  {
+    // Adjacent timestamps can follow a held preroll. A PTS jump alone
+    // (for example after a seek) says nothing about time on screen.
+    const auto now = DVBRIDGE::MonotonicNowNs();
+    if (now > presented->second && (now - presented->second) / 1000.0 > 3.0 * frametime)
+      renderPts -= frametime;
+  }
+#endif
+
   const bool physicalPhase = cb1Async && m_clockSync.m_enabled && !isPaused &&
       m_dvdClock.GetClockSpeed() == 1.0;
   // An audio rebase after a seek invalidates the phase samples taken before it.
@@ -2041,8 +2169,8 @@ void CRenderManager::PrepareNextRender()
   double ptsTolerance = 0;
   if (m_clockSync.m_enabled)
   {
-    // Keep calibrating, as Kodi does; missing anchors never contribute CPU phase.
-    if (!physicalPhase || completionAge)
+    // Keep calibrating while playing; missing anchors never contribute CPU phase.
+    if (!clockPaused && (!physicalPhase || completionAge))
     {
       double err = fmod(renderPts - nextFramePts - completionAge.value_or(0.0), frametime);
       if (physicalPhase)
@@ -2190,6 +2318,10 @@ void CRenderManager::PrepareNextRender()
       m_lateframes = 0;
 
     m_presentstep = PRESENT_FLIP;
+#ifdef CB1_HAS_HDR10_AI
+    if (!priming)
+      m_aiSwitchPriming = false;
+#endif
     m_discard.push_back(m_presentsource);
     m_presentsource = idx;
     m_presentedOverlaysValid = true;

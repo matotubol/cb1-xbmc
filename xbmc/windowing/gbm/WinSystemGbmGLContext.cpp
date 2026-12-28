@@ -7,6 +7,9 @@
  */
 
 #include "WinSystemGbmGLContext.h"
+#ifdef HAVE_DVBRIDGE
+#include "MenuSubtitle.h"
+#endif
 #include "SDROutputGamut.h"
 #include "ServiceBroker.h"
 #include "utils/DVBridgeDiagnosticLog.h"
@@ -493,6 +496,7 @@ void CWinSystemGbmGLContext::PublishVideoSource(
 void CWinSystemGbmGLContext::PresentFrame(bool rendered, bool videoLayer)
 {
 #ifdef HAVE_DVBRIDGE
+  m_managedStudio.Poll();
   // Keep the last scanout during a flush and cancel only unsubmitted output.
   if ((m_cb1FramePending || m_dvFrame) && m_dvBridge)
   {
@@ -1478,6 +1482,7 @@ bool CWinSystemGbmGLContext::ConfigureGuiCompositing(int colorTransfer, float ga
   {
 #ifdef HAVE_DVBRIDGE
     m_dvPQSubtitleFbo.Cleanup();
+    m_dvMenuSubtitleFbo.Cleanup();
     m_dvPQSubtitleWidth = m_dvPQSubtitleHeight = 0;
     m_dvPQSubtitleDraws = 0;
     m_dvPQGuiMergeAttempted = m_dvPQGuiComposed = false;
@@ -1726,6 +1731,10 @@ void CWinSystemGbmGLContext::CompositeGui()
   bool hasPQSubtitles = false;
 #ifdef HAVE_DVBRIDGE
   hasPQSubtitles = !m_sdrConversion && HasDVBridgeScreenshot() && m_dvPQSubtitleDraws != 0;
+  const bool behindMenu = m_dvMenuSubtitleFbo.IsValid() &&
+                          m_dvMenuSubtitleGeneration == m_dvGUIContentGeneration;
+  if (!behindMenu && m_dvMenuSubtitleFbo.IsValid() && !hasPQSubtitles)
+    m_dvMenuSubtitleFbo.Cleanup();
 #endif
   if (m_guiWillRender)
   {
@@ -1737,6 +1746,11 @@ void CWinSystemGbmGLContext::CompositeGui()
 #endif
     );
     m_guiFboClean = guiEmpty;
+#ifdef HAVE_DVBRIDGE
+    if (behindMenu && hasPQSubtitles &&
+        GetGUIElementCount() == m_dvPQSubtitleDraws + m_dvMenuSubtitleDraws)
+      m_guiFboClean = true;
+#endif
     if (guiEmpty && !hasPQSubtitles)
       return;
   }
@@ -1794,6 +1808,8 @@ void CWinSystemGbmGLContext::CompositeGui()
       const auto* output = m_dvBridge->HDR10Output();
       m_compositeShader->SetSDRBT2020(output && output->container.primaries == PL_COLOR_PRIM_BT_2020);
     }
+    else if (UsesPremultipliedGui())
+      m_compositeShader->SetSDRBT2020(false, true);
     if (playerLed)
     {
       const auto& tv = m_dvSelection.policy.tv;
@@ -1875,6 +1891,17 @@ void CWinSystemGbmGLContext::CompositeGui()
 
   // PQ subtitles keep their original luminance and premultiplied alpha.
 #ifdef HAVE_DVBRIDGE
+  if (dvComposite && behindMenu)
+  {
+    glBindTexture(GL_TEXTURE_2D, m_dvMenuSubtitleFbo.Texture());
+    m_compositeShader->SetInputPQ(false);
+    m_compositeShader->Enable();
+    const bool nativeSize = m_guiFboWidth == m_nWidth && m_guiFboHeight == m_nHeight &&
+                            GetGfxContext().GetStereoMode() == RenderStereoMode::OFF;
+    DrawMenuSubtitle(nativeSize ? m_dvMenuSubtitleBounds : CRect{}, m_nWidth, m_nHeight,
+                     directHDR10, 0);
+    m_compositeShader->Disable();
+  }
   if (hasPQSubtitles)
   {
     glActiveTexture(GL_TEXTURE0);
@@ -1907,7 +1934,7 @@ void CWinSystemGbmGLContext::CompositeGui()
   m_compositeShader->SetOutputRange(1.0f, 0.0f);
   m_compositeShader->SetPlayerLed();
 #ifdef HAVE_DVBRIDGE
-  if (m_sdrConversion)
+  if (dvComposite)
     m_compositeShader->SetSDRBT2020(false);
 #endif
 
@@ -2819,17 +2846,18 @@ bool CWinSystemGbmGLContext::RetainNativeDVOutput(const VideoPicture& picture)
 bool CWinSystemGbmGLContext::RetainHDR10DVOutput(const VideoPicture& picture)
 {
   // Source format and policy can change independently of the current scanout.
-  if (picture.hdrType != StreamHdrType::HDR_TYPE_HDR10 || picture.doviSourceInfo.profile ||
+  const bool plus = picture.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS;
+  if ((!plus && picture.hdrType != StreamHdrType::HDR_TYPE_HDR10) || picture.doviSourceInfo.profile ||
       !picture.stereoMode.empty() || !picture.doviSourceBinding.Valid() ||
       !m_dvState.Captured() || m_dvSelection.route != DVBRIDGE::OutputRoute::NativeDV ||
       m_dvStopPending || m_dvEndPending || m_dvActivating || m_dvRecoveryPending ||
       m_dvOrdinaryFrame || HasPendingDVOutputSurface() || !HDR10AIFrameCommitted())
     return false;
-  const auto preferences = DVBRIDGE::FrameOutputSettings();
+  const auto preferences = DVBRIDGE::FrameOutputSettings(plus);
   const auto mode = preferences.hdr10Source;
-  if ((mode != DVBRIDGE::HDR10SourceMode::ReferenceDV &&
-       mode != DVBRIDGE::HDR10SourceMode::EnhancedDV) ||
-      !m_dvContext->HDR10AI().Current(m_aiActivation, preferences))
+  const bool compatible = plus ? mode == DVBRIDGE::HDR10SourceMode::HDR10PlusDV :
+      mode == DVBRIDGE::HDR10SourceMode::ReferenceDV || mode == DVBRIDGE::HDR10SourceMode::EnhancedDV;
+  if (!compatible || !m_dvContext->HDR10AI().Current(m_aiActivation, preferences))
     return false;
 
   // Keep the accepted framebuffer and connector state, while resetting
@@ -4280,6 +4308,12 @@ bool KODI::WINDOWING::GBM::HasDVBridgeScreenshot(CWinSystemBase& window)
   return gbm && gbm->HasDVBridgeScreenshot();
 }
 
+bool KODI::WINDOWING::GBM::UsesPresentedScreenshot(CWinSystemBase& window)
+{
+  auto* gbm = dynamic_cast<CWinSystemGbmGLContext*>(&window);
+  return gbm && gbm->UsesPresentedScreenshot();
+}
+
 bool KODI::WINDOWING::GBM::IsDVBridgeScreenshotSDR(CWinSystemBase& window)
 {
   auto* gbm = dynamic_cast<CWinSystemGbmGLContext*>(&window);
@@ -4467,10 +4501,12 @@ bool CWinSystemGbmGLContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
     return true;
 
   const bool studioCapture = !compositeRequests.empty() && compositeRequests.front()->spec.studio;
+  const bool presentedCapture = studioCapture || (!compositeRequests.empty() &&
+      compositeRequests.front()->spec.IsCompositeScreenshot() && UsesPresentedScreenshot());
   bool capturing = !compositeRequests.empty() &&
-      (!studioCapture || (capturePlayer && capturePlayer->IsPausedPlayback()));
+      (!presentedCapture || (capturePlayer && capturePlayer->IsPausedPlayback()));
   const bool masterCapture=capturing && dvbridge_mode_native_reference(m_dvSelection.policy.mode);
-  if (masterCapture)
+  if (masterCapture || (presentedCapture && capturing))
     m_dvBridge->InvalidateScreenshot();
   else if (capture && (m_hdrConversion || dvbridge_mode_native_reference(m_dvSelection.policy.mode)))
   {
@@ -4918,53 +4954,76 @@ void CWinSystemGbmGLContext::RecordDVSubtitle(const CRect& rect, unsigned textur
     m_dvSubtitleContent = (m_dvSubtitleContent ^ std::bit_cast<uint32_t>(value)) * 1099511628211ULL;
   if (m_dvPQSubtitleRendering)
     ++m_dvPQSubtitleDraws;
+  else if (m_dvMenuSubtitleRendering)
+  {
+    m_dvMenuSubtitleBounds.Union(rect);
+    ++m_dvMenuSubtitleDraws;
+  }
 }
 
-bool CWinSystemGbmGLContext::BeginDVPQSubtitle()
+bool CWinSystemGbmGLContext::BeginDVPQSubtitle(bool behindMenu)
 {
   if (m_sdrConversion) return false;
   if (!HasDVBridgeScreenshot() || !m_guiCompositing || !m_guiWillRender)
     return false;
+  // BeginGuiComposite primes the PQ target. A failed allocation must leave
+  // the ordinary SDR subtitle path available.
+  const bool resize = !m_dvPQSubtitleFbo.IsValid() || m_dvPQSubtitleWidth != m_guiFboWidth ||
+                      m_dvPQSubtitleHeight != m_guiFboHeight;
+  if (behindMenu && resize)
+    return false;
+  auto& target = behindMenu ? m_dvMenuSubtitleFbo : m_dvPQSubtitleFbo;
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &m_dvPQPreviousFbo);
-  if (!m_dvPQSubtitleFbo.IsValid() || m_dvPQSubtitleWidth != m_guiFboWidth ||
-      m_dvPQSubtitleHeight != m_guiFboHeight)
+  if (resize || !target.IsValid())
   {
-    m_dvPQSubtitleFbo.Cleanup();
-    if (!m_dvPQSubtitleFbo.Initialize() ||
-        !m_dvPQSubtitleFbo.CreateAndBindToTexture(GL_TEXTURE_2D, m_guiFboWidth,
-                                                m_guiFboHeight, GL_RGBA16F, GL_HALF_FLOAT) ||
+    if (resize)
+      m_dvMenuSubtitleFbo.Cleanup();
+    target.Cleanup();
+    if (!target.Initialize() ||
+        !target.CreateAndBindToTexture(GL_TEXTURE_2D, m_guiFboWidth, m_guiFboHeight,
+                                       behindMenu ? GL_RGBA8 : GL_RGBA16F,
+                                       behindMenu ? GL_UNSIGNED_BYTE : GL_HALF_FLOAT) ||
         (GetEnabledFrontToBackRendering() &&
-         !m_dvPQSubtitleFbo.AttachDepthBuffer(m_guiFboWidth, m_guiFboHeight)))
+         !target.AttachDepthBuffer(m_guiFboWidth, m_guiFboHeight)))
     {
-      DVBRIDGE::DiagnosticLog(LOGERROR, "CB1: PQ subtitle framebuffer allocation failed");
-      m_dvPQSubtitleFbo.Cleanup();
+      DVBRIDGE::DiagnosticLog(LOGERROR, "CB1: subtitle framebuffer allocation failed");
+      target.Cleanup();
       glBindFramebuffer(GL_FRAMEBUFFER, m_dvPQPreviousFbo);
       return false;
     }
     m_dvPQSubtitleWidth = m_guiFboWidth;
     m_dvPQSubtitleHeight = m_guiFboHeight;
   }
-  if (!m_dvPQSubtitleFbo.BeginRender())
+  if (!target.BeginRender())
   {
     glBindFramebuffer(GL_FRAMEBUFFER, m_dvPQPreviousFbo);
     return false;
   }
-  if (!m_dvPQSubtitleCleared)
+  if (behindMenu ? m_dvMenuSubtitleGeneration != m_dvGUIContentGeneration : !m_dvPQSubtitleCleared)
   {
     const bool scissor = glIsEnabled(GL_SCISSOR_TEST);
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     if (scissor) glEnable(GL_SCISSOR_TEST);
-    m_dvPQSubtitleCleared = true;
+    if (behindMenu)
+    {
+      m_dvMenuSubtitleGeneration = m_dvGUIContentGeneration;
+      m_dvMenuSubtitleBounds = {};
+      m_dvMenuSubtitleDraws = 0;
+    }
+    else
+      m_dvPQSubtitleCleared = true;
   }
-  m_dvPQSubtitleRendering = true;
+  m_dvPQSubtitleRendering = !behindMenu;
+  m_dvMenuSubtitleRendering = behindMenu;
   return true;
 }
 
 void CWinSystemGbmGLContext::EndDVPQSubtitle()
 {
   m_dvPQSubtitleRendering = false;
+  m_dvMenuSubtitleRendering = false;
   glBindFramebuffer(GL_FRAMEBUFFER, m_dvPQPreviousFbo);
 }
 
@@ -5123,6 +5182,9 @@ bool CWinSystemGbmGLContext::EndDVBridge()
 
 bool CWinSystemGbmGLContext::DestroyWindowSystem()
 {
+#ifdef HAVE_DVBRIDGE
+  m_managedStudio.Finish(false);
+#endif
   m_modeHold.Cancel();
   if (!EndDVBridge())
     return false;
@@ -5170,6 +5232,9 @@ bool CWinSystemGbmGLContext::RetireDVContext()
 
 bool CWinSystemGbmGLContext::DestroyWindow()
 {
+#ifdef HAVE_DVBRIDGE
+  m_managedStudio.Finish(false);
+#endif
   m_modeHold.Cancel();
   if (!EndDVBridge() || !RetireDVContext()) return false;
   // Drawable retirement must not discard deferred playback/SDR cleanup.
