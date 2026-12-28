@@ -131,6 +131,10 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
 
     case TMSG_QUIT:
       m_app.SetExitCode(EXITCODE_QUIT);
+#if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
+      // Recording the CEC exit code alone leaves the Linux event loop running.
+      m_app.Stop(EXITCODE_QUIT);
+#endif
       break;
 
     case TMSG_SHUTDOWN:
