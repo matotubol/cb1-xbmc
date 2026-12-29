@@ -19,10 +19,25 @@ namespace KODI::VIDEO::UPSCALER
 {
 namespace
 {
-constexpr auto ROOT = "/usr/share/cb1/external-upscalers";
-constexpr auto MANIFEST = "/usr/share/cb1/external-upscalers/manifest.json";
-constexpr auto MODELS_MANIFEST = "/usr/share/cb1/external-upscalers/models/manifest.json";
-constexpr auto SPECIALIZER = "/usr/share/cb1/external-upscalers/specialize.py";
+// A developer build may carry its own private, fixed bundle alongside Kodi.
+// The system installation still requires root-owned files.
+#ifdef CB1_LOCAL_UPSCALERS
+#define CB1_BUNDLE CB1_LOCAL_UPSCALERS
+bool TrustedOwner(uid_t owner)
+{
+  return owner != 0 && owner == getuid() && owner == geteuid() && getgid() == getegid();
+}
+#else
+#define CB1_BUNDLE "/usr/share/cb1"
+constexpr bool TrustedOwner(uid_t owner)
+{
+  return owner == 0;
+}
+#endif
+constexpr auto ROOT = CB1_BUNDLE "/external-upscalers";
+constexpr auto MANIFEST = CB1_BUNDLE "/external-upscalers/manifest.json";
+constexpr auto MODELS_MANIFEST = CB1_BUNDLE "/external-upscalers/models/manifest.json";
+constexpr auto SPECIALIZER = CB1_BUNDLE "/external-upscalers/specialize.py";
 constexpr auto PYTHON = "/usr/bin/python3";
 constexpr size_t MAX_SHADER_BYTES = 1024 * 1024;
 constexpr size_t MAX_MANIFEST_BYTES = 16 * 1024;
@@ -31,7 +46,7 @@ bool Trusted(const char* path, bool directory)
 {
   struct stat st{};
   return lstat(path, &st) == 0 && (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)) &&
-         st.st_uid == 0 && !(st.st_mode & (S_IWGRP | S_IWOTH));
+         TrustedOwner(st.st_uid) && !(st.st_mode & (S_IWGRP | S_IWOTH));
 }
 
 struct Slot
@@ -48,7 +63,7 @@ CVariant ReadManifest(const char* path)
     return {};
   struct stat st{};
   std::string text;
-  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && TrustedOwner(st.st_uid) &&
       !(st.st_mode & (S_IWGRP | S_IWOTH)) && st.st_size > 0 &&
       static_cast<uint64_t>(st.st_size) <= MAX_MANIFEST_BYTES)
   {
@@ -73,7 +88,7 @@ CVariant ReadManifest(const char* path)
 
 Slots LoadManifest()
 {
-  if (!Trusted("/usr/share/cb1", true) || !Trusted(ROOT, true) ||
+  if (!Trusted(CB1_BUNDLE, true) || !Trusted(ROOT, true) ||
       !Trusted(SPECIALIZER, false) || access(PYTHON, X_OK) != 0)
     return {};
   const auto json = ReadManifest(MANIFEST);
@@ -234,7 +249,7 @@ std::string ExternalNScaleVersion(int method)
   const auto label = ExternalLabel(method);
   const char* profile = label == "CB1 NScale" ? "nscale" :
       label == "CB1 NScale Fast" ? "nscale-fast" : nullptr;
-  if (!profile || !Trusted("/usr/share/cb1/external-upscalers/models", true))
+  if (!profile || !Trusted(CB1_BUNDLE "/external-upscalers/models", true))
     return {};
 
   static const CVariant manifest = ReadManifest(MODELS_MANIFEST);

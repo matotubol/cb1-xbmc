@@ -1038,17 +1038,31 @@ int UpscalerUnavailable(int method, const VideoStreamInfo& stream,
   const bool hlg = video.tags.transfer == AVCOL_TRC_ARIB_STD_B67;
   const bool hdr = video.outputType == VideoOutputType::HDR10 ||
       video.outputType == VideoOutputType::HDR10Plus || video.outputType == VideoOutputType::HLG;
+  int sourceBits = video.sourceBits;
   if (UsesExternalHooks(method))
   {
-    if (!video.outputType || !ExternalSupportsSignal(method,
-        ExternalSignal(hdr, pq, hlg, video.tags.fullRange, video.sourceBits)))
+    // Ordinary SDR playback can have no CB1 output transaction (e.g. Wayland).
+    // Only admit decoder formats supported by the native spatial renderer.
+    const bool nativeSDR = stream.hdrType == StreamHdrType::HDR_TYPE_NONE &&
+                           stream.hdrTypeAlt == StreamHdrType::HDR_TYPE_NONE &&
+                           (!video.outputType || video.outputType == VideoOutputType::SDR);
+    if (nativeSDR && !sourceBits)
+    {
+      const auto format = CServiceBroker::GetDataCacheCore().GetVideoPixelFormat();
+      if (format == "yuv420p" || format == "yuvj420p" || format == "nv12")
+        sourceBits = 8;
+      else if (format == "yuv420p10le" || format == "p010le")
+        sourceBits = 10;
+    }
+    if ((!video.outputType && !nativeSDR) || !ExternalSupportsSignal(method,
+        ExternalSignal(hdr, pq, hlg, video.tags.fullRange, sourceBits)))
       return 41522;
   }
   else if (!CnnEnlargement(src.Width(), src.Height(), dst.Width(), dst.Height()))
     return 41524;
   // The actual matrix, field and textures are renderer-owned. Unknown telemetry
   // is provisional; observed tags use the same domain rules as that renderer.
-  const int bits = video.sourceBits ? video.sourceBits : hdr ? 10 : 8;
+  const int bits = sourceBits ? sourceBits : hdr ? 10 : 8;
   const int primaries = video.tags.primaries >= 0 ? video.tags.primaries :
       hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_UNSPECIFIED;
   const int transfer = video.tags.transfer >= 0 ? video.tags.transfer :
